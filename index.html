@@ -1150,7 +1150,7 @@ const { useState, useEffect, useMemo, useCallback, useRef } = React;
 // ============================================================
 // CONFIG
 // ============================================================
-const APP_VERSION = "1.2.2";
+const APP_VERSION = "1.2.3";
 // Nome dell'ente: compare in testata, login, PDF ed Excel. Cambialo qui se serve.
 const ENTE = "Pro Loco Fabbrico APS";
 const ENTE_UP = ENTE.toUpperCase();
@@ -1924,16 +1924,28 @@ const testoErroreBio = e => (e && e.name === "NotAllowedError") ? "Riconosciment
   : (e && e.name === "InvalidStateError") ? "Su questo dispositivo è già attivo."
   : "Riconoscimento non disponibile: " + ((e && e.message) || e);
 
-// Dopo l'accesso con la password, su un dispositivo senza codice: propone di sceglierlo
+// Dopo l'accesso con la password, su un dispositivo senza accesso rapido.
+// Come nelle altre app: prima il riconoscimento (Face ID / impronta), poi,
+// se si vuole, un codice di riserva. Dove il riconoscimento non c'e', il codice.
 function SchermataAttivaBlocco({ utente, onFine }) {
-  const [passo, setPasso] = useState("pin");   // pin | bio
+  const [bioOk, setBioOk] = useState(null);     // null = sto controllando
+  const [passo, setPasso] = useState("");       // bio | pin | riserva
   const [pin1, setPin1] = useState("");
   const [pin2, setPin2] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
-  const [bioOk, setBioOk] = useState(false);
   const nomeBio = nomeBiometria();
-  useEffect(() => { biometriaDisponibile().then(setBioOk); }, []);
+  const NomeBio = nomeBio.charAt(0).toUpperCase() + nomeBio.slice(1);
+  useEffect(() => {
+    biometriaDisponibile().then(ok => { setBioOk(ok); setPasso(p => p || (ok ? "bio" : "pin")); });
+  }, []);
+  const attivaBio = async () => {
+    setErr(""); setBusy(true);
+    try {
+      salvaAccessoRapido(utente, { ...(leggiSblocco(utente.uid) || {}), bio: await registraBiometria(utente) });
+      setBusy(false); setPasso("riserva");
+    } catch (er) { setErr(testoErroreBio(er)); setBusy(false); }
+  };
   const imposta = async (e) => {
     e.preventDefault(); setErr("");
     const problema = controllaNuovoPin(pin1, pin2);
@@ -1941,54 +1953,73 @@ function SchermataAttivaBlocco({ utente, onFine }) {
     setBusy(true);
     try {
       salvaAccessoRapido(utente, { ...(leggiSblocco(utente.uid) || {}), pin: await creaPin(pin1), tentativi: 0 });
-      setPin1(""); setPin2("");
-      if (bioOk) { setPasso("bio"); setBusy(false); } else onFine();
+      onFine();
     } catch (er) { setErr("Non riesco a salvare il codice: " + (er.message || er)); setBusy(false); }
   };
-  const attivaBio = async () => {
-    setErr(""); setBusy(true);
-    try { salvaAccessoRapido(utente, { ...(leggiSblocco(utente.uid) || {}), bio: await registraBiometria(utente) }); onFine(); }
-    catch (er) { setErr(testoErroreBio(er)); setBusy(false); }
-  };
   const pinStyle = {fontSize:22, letterSpacing:"0.4em", textAlign:"center"};
+  const testo = {fontSize:13, lineHeight:1.55, color:"var(--ink-2)", margin:"-4px 0 14px"};
+  const link = (t, fn) => <a href="#" onClick={e => { e.preventDefault(); fn(); }}>{t}</a>;
+  const campiPin = (
+    <>
+      <div className="field">
+        <label>Codice (da 4 a 8 cifre)</label>
+        <input type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="new-password" autoFocus maxLength={8}
+          value={pin1} onChange={e => { setPin1(e.target.value.replace(/\D/g, "")); setErr(""); }} style={pinStyle} />
+      </div>
+      <div className="field">
+        <label>Ripeti il codice</label>
+        <input type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="new-password" maxLength={8}
+          value={pin2} onChange={e => { setPin2(e.target.value.replace(/\D/g, "")); setErr(""); }} style={pinStyle} />
+      </div>
+    </>
+  );
   return (
     <div style={{position:"fixed", inset:0, zIndex:900, background:"var(--bg, #f6f4ef)", overflow:"auto"}}>
       <div className="login-shell">
-        {passo === "pin" ? (
+        {!passo && (
+          <div className="login-card"><div className="logo">{ENTE}</div><div className="tag">Un momento…</div></div>
+        )}
+        {passo === "bio" && (
+          <div className="login-card">
+            <div className="logo">{ENTE}</div>
+            <div className="tag">🔒 Proteggi l'app su questo dispositivo</div>
+            <p style={testo}>L'app si blocca ogni volta che la chiudi. Attiva {nomeBio} per riaprirla con un attimo, come le altre app.</p>
+            {err && <div className="err">{err}</div>}
+            <button type="button" className="btn accent" onClick={attivaBio} disabled={busy} style={{width:"100%"}}>{busy ? "Attendo il telefono…" : `Attiva ${nomeBio}`}</button>
+            <div style={{textAlign:"center", marginTop:14, fontSize:12.5, lineHeight:1.7}}>
+              <div>{link("Preferisco un codice", () => { setErr(""); setPasso("pin"); })}</div>
+              <div>{link("Più tardi", onFine)}</div>
+              <div style={{color:"var(--ink-3)"}}>Senza {nomeBio} né codice, a ogni apertura ti chiede la password.</div>
+            </div>
+          </div>
+        )}
+        {passo === "riserva" && (
+          <form className="login-card" onSubmit={imposta}>
+            <div className="logo">{ENTE}</div>
+            <div className="tag">✓ {NomeBio} attivo</div>
+            <p style={testo}>Vuoi anche un codice di riserva, per quando {nomeBio} non va? Altrimenti in quel caso userai la password.</p>
+            {err && <div className="err">{err}</div>}
+            {campiPin}
+            <button className="btn" type="submit" disabled={busy || !pin1 || !pin2} style={{width:"100%"}}>{busy ? "Salvo…" : "Aggiungi codice"}</button>
+            <button type="button" className="btn accent" onClick={onFine} style={{width:"100%", marginTop:10}}>Non serve, entra</button>
+          </form>
+        )}
+        {passo === "pin" && (
           <form className="login-card" onSubmit={imposta}>
             <div className="logo">{ENTE}</div>
             <div className="tag">🔒 Proteggi l'app su questo dispositivo</div>
-            <p style={{fontSize:13, lineHeight:1.55, color:"var(--ink-2)", margin:"-4px 0 14px"}}>
-              L'app si blocca ogni volta che la chiudi. Scegli un codice da 4 a 8 cifre per riaprirla{bioOk ? `; dopo puoi attivare anche ${nomeBio}` : ""}.
+            <p style={testo}>
+              {bioOk ? "Scegli il codice per riaprire l'app." : `Qui ${nomeBio} non è disponibile: scegli un codice per riaprire l'app ogni volta che la chiudi.`}
             </p>
             {err && <div className="err">{err}</div>}
-            <div className="field">
-              <label>Codice</label>
-              <input type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="new-password" autoFocus maxLength={8}
-                value={pin1} onChange={e => { setPin1(e.target.value.replace(/\D/g, "")); setErr(""); }} style={pinStyle} />
-            </div>
-            <div className="field">
-              <label>Ripeti il codice</label>
-              <input type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="new-password" maxLength={8}
-                value={pin2} onChange={e => { setPin2(e.target.value.replace(/\D/g, "")); setErr(""); }} style={pinStyle} />
-            </div>
-            <button className="btn accent" type="submit" disabled={busy || !pin1 || !pin2}>{busy ? "Salvo…" : "Attiva codice"}</button>
-            <div style={{textAlign:"center", marginTop:14, fontSize:12.5, lineHeight:1.5}}>
-              <a href="#" onClick={e => { e.preventDefault(); onFine(); }}>Più tardi</a>
-              <div style={{color:"var(--ink-3)", marginTop:4}}>Senza codice, ogni volta che riapri l'app ti chiede la password.</div>
+            {campiPin}
+            <button className="btn accent" type="submit" disabled={busy || !pin1 || !pin2} style={{width:"100%"}}>{busy ? "Salvo…" : "Attiva codice"}</button>
+            <div style={{textAlign:"center", marginTop:14, fontSize:12.5, lineHeight:1.7}}>
+              {bioOk && <div>{link(`Torna a ${nomeBio}`, () => { setErr(""); setPasso("bio"); })}</div>}
+              <div>{link("Più tardi", onFine)}</div>
+              <div style={{color:"var(--ink-3)"}}>Senza codice, a ogni apertura ti chiede la password.</div>
             </div>
           </form>
-        ) : (
-          <div className="login-card">
-            <div className="logo">{ENTE}</div>
-            <div className="tag">✓ Codice attivato</div>
-            <p style={{fontSize:13, lineHeight:1.55, color:"var(--ink-2)", margin:"-4px 0 14px"}}>Vuoi aprire l'app anche con {nomeBio} su questo dispositivo?</p>
-            {err && <div className="err">{err}</div>}
-            <button type="button" className="btn accent" onClick={attivaBio} disabled={busy}>Attiva {nomeBio}</button>
-            <div style={{textAlign:"center", marginTop:14, fontSize:12.5}}>
-              <a href="#" onClick={e => { e.preventDefault(); onFine(); }}>Non ora, uso il codice</a>
-            </div>
-          </div>
         )}
       </div>
     </div>
@@ -2000,7 +2031,9 @@ function SchermataBlocco({ utente, cfg, pwv, onSblocca, onEsci }) {
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const bio = cfg && cfg.bio, haPin = cfg && cfg.pin;
-  const conPw = !bio && !haPin && !!pwv;   // nessun accesso rapido: si sblocca con la password (anche offline)
+  const [alt, setAlt] = useState(!bio);   // con il riconoscimento attivo, codice/password solo se li chiedi
+  const mostraPin = !!haPin && alt;
+  const conPw = !haPin && !!pwv && alt;   // niente codice: in alternativa la password (controllata qui, anche offline)
   const provaPw = async () => {
     if (!conPw || busy || !pin) return;
     setBusy(true); setErr("");
@@ -2016,7 +2049,7 @@ function SchermataBlocco({ utente, cfg, pwv, onSblocca, onEsci }) {
   const provaBio = async (auto) => {
     setErr("");
     try { if (await verificaBiometria(bio)) onSblocca(); else setErr("Riconoscimento non riuscito."); }
-    catch (e) { if (!auto) setErr(testoErroreBio(e)); }
+    catch (e) { if (!auto) setErr(testoErroreBio(e) + (haPin || pwv ? ` Puoi usare ${haPin ? "il codice" : "la password"}.` : "")); }
   };
   // propongo subito il riconoscimento (se il telefono lo consente senza tocco)
   useEffect(() => { if (bio) provaBio(true); }, []);
@@ -2055,21 +2088,26 @@ function SchermataBlocco({ utente, cfg, pwv, onSblocca, onEsci }) {
                 <input type="password" autoComplete="current-password" autoFocus value={pin} onChange={e => { setPin(e.target.value); setErr(""); }} disabled={busy} aria-label="Password" />
               </div>
               <button className="btn accent" type="submit" disabled={busy || !pin}>{busy ? "Controllo…" : "Sblocca"}</button>
-              <div style={{fontSize:12, color:"var(--ink-3)", textAlign:"center", marginTop:10, lineHeight:1.5}}>Con un codice o il Face ID (menu «Accesso rapido») fai prima.</div>
+              {!bio && <div style={{fontSize:12, color:"var(--ink-3)", textAlign:"center", marginTop:10, lineHeight:1.5}}>Con il Face ID o un codice (menu «Accesso rapido») fai prima.</div>}
             </>
           )}
           {bio && (
-            <button type="button" className="btn accent" style={{marginBottom: haPin ? 16 : 0}} onClick={() => provaBio(false)}>Sblocca con {nomeBio}</button>
+            <button type="button" className={"btn " + (alt ? "" : "accent")} style={{width:"100%", marginBottom: alt ? 16 : 0}} onClick={() => provaBio(false)}>Sblocca con {nomeBio}</button>
           )}
-          {haPin && (
+          {bio && !alt && (haPin || pwv) && (
+            <div style={{textAlign:"center", marginTop:12, fontSize:12.5}}>
+              <a href="#" onClick={e => { e.preventDefault(); setErr(""); setAlt(true); }}>{haPin ? "Usa il codice" : "Usa la password"}</a>
+            </div>
+          )}
+          {mostraPin && (
             <>
               <div className="field">
-                <label>{bio ? "Oppure usa il codice" : "Codice"}</label>
-                <input type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="off" autoFocus={!bio}
+                <label>{bio ? "Codice" : "Codice"}</label>
+                <input type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="off" autoFocus
                   value={pin} onChange={e => cambia(e.target.value)} disabled={busy}
                   style={{fontSize:22, letterSpacing:"0.4em", textAlign:"center"}} aria-label="Codice di sblocco" />
               </div>
-              <button className={"btn " + (bio ? "" : "accent")} type="submit" disabled={busy || !pin}>{busy ? "Controllo…" : "Sblocca"}</button>
+              <button className="btn accent" type="submit" disabled={busy || !pin}>{busy ? "Controllo…" : "Sblocca"}</button>
             </>
           )}
           <div style={{textAlign:"center", marginTop:14, fontSize:12.5}}>
