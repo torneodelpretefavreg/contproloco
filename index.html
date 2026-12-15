@@ -454,6 +454,13 @@
     color: var(--ink-3);
     font-weight: 600;
   }
+  /* Campo "Cerca" di Movimenti e Libro Giornale */
+  .cerca-box { position: relative; display: flex; align-items: center; margin-bottom: 12px; max-width: 560px; }
+  .cerca-box .ico { position: absolute; left: 12px; font-size: 14px; color: var(--ink-3); pointer-events: none; }
+  .cerca-box input { width: 100%; padding: 10px 38px 10px 36px; font-size: 14px; border-radius: 10px; }
+  .cerca-box .pulisci { position: absolute; right: 6px; border: 0; background: transparent; color: var(--ink-3); font-size: 16px; cursor: pointer; padding: 4px 8px; line-height: 1; }
+  .cerca-esito { font-size: 12px; color: var(--ink-3); margin: -6px 0 12px; }
+  @media (max-width: 640px) { .cerca-box { max-width: none; } .cerca-box input { font-size: 16px; } }
 
   /* === LOGIN === */
   .login-shell {
@@ -1143,7 +1150,7 @@ const { useState, useEffect, useMemo, useCallback, useRef } = React;
 // ============================================================
 // CONFIG
 // ============================================================
-const APP_VERSION = "1.1.1";
+const APP_VERSION = "1.1.2";
 // Nome dell'ente: compare in testata, login, PDF ed Excel. Cambialo qui se serve.
 const ENTE = "Pro Loco Fabbrico APS";
 const ENTE_UP = ENTE.toUpperCase();
@@ -4462,6 +4469,37 @@ function CespiteFormQuick({ cespite, onSave, onSkip }) {
 // ============================================================
 // PAGINA: LISTA MOVIMENTI
 // ============================================================
+// ============================================================
+// CERCA (Movimenti, Libro Giornale): ogni parola scritta deve comparire da
+// qualche parte (descrizione, conti, categoria, documento, BU, note, importo,
+// data), senza badare a maiuscole e accenti. Gli importi si trovano scritti
+// in piu' modi: 1234,5 · 1.234,50 · 1234.50; le date come 28/02/2026 o 28/02.
+const normCerca = (t) => String(t == null ? "" : t).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+function testoImportoCerca(n) {
+  const x = Number(n);
+  if (!x || isNaN(x)) return "";
+  const a = Math.abs(x), it = fmt(a), senzaPunti = it.replace(/\./g, "");
+  return [it, senzaPunti, senzaPunti.replace(",", "."), String(a), String(a).replace(".", ",")].join(" ");
+}
+const testoDataCerca = (iso) => iso ? [iso, fmtDate(iso)].join(" ") : "";
+function paroleCerca(q) { return normCerca(q).split(/\s+/).filter(Boolean); }
+function corrispondeCerca(parole, ...campi) {
+  if (!parole.length) return true;
+  const testo = normCerca(campi.filter(c => c != null && c !== "").join(" \u00b7 "));
+  return parole.every(w => testo.includes(w));
+}
+function CampoCerca({ value, onChange, placeholder }) {
+  return (
+    <div className="cerca-box">
+      <span className="ico" aria-hidden="true">🔍</span>
+      <input type="search" value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder || "Cerca…"}
+        aria-label="Cerca" autoComplete="off" enterKeyHint="search"
+        onKeyDown={e => { if (e.key === "Escape") onChange(""); }} />
+      {value && <button type="button" className="pulisci" onClick={() => onChange("")} aria-label="Svuota la ricerca" title="Svuota">✕</button>}
+    </div>
+  );
+}
+
 function PageMovimenti({ conti, movimenti, saldiIniziali, stagione, categorie, onToast }) {
   const [docMov, setDocMov] = useState(null);   // movimento di cui modifico solo il documento
   const [filterTipo, setFilterTipo] = useState("");
@@ -4627,11 +4665,14 @@ function PageMovimenti({ conti, movimenti, saldiIniziali, stagione, categorie, o
       .filter(m => !filterBu || m.bu === filterBu)
       .filter(m => !filterOrigine || (filterOrigine === "imp" ? m.importato : !m.importato))
       .filter(m => {
-        if (!filterText) return true;
-        const t = filterText.toLowerCase();
-        return (m.descrizione || "").toLowerCase().includes(t)
-          || (m.categoria || "").toLowerCase().includes(t)
-          || testoDocumento(m.documento).toLowerCase().includes(t);
+        const parole = paroleCerca(filterText);
+        if (!parole.length) return true;
+        const nomeConto = c => contiMap[c] ? `${String(c).padStart(2, "0")} ${contiMap[c].nome}` : "";
+        return corrispondeCerca(parole,
+          m.descrizione, m.categoria, testoDocumento(m.documento), m.documento && m.documento.allegato && m.documento.allegato.nome,
+          nomeConto(m.contoLiquidita), nomeConto(m.contoPdC), nomeConto(m.contoLiquiditaDest),
+          m.bu, m.note, m.tipo, m.apertura ? "apertura" : "", m.importato ? "importato" : "",
+          testoImportoCerca(m.importo), testoDataCerca(m.data), m.mese);
       })
       .sort((a,b) => {
         // ordinamento primario: data decrescente
@@ -4640,7 +4681,7 @@ function PageMovimenti({ conti, movimenti, saldiIniziali, stagione, categorie, o
         // ordinamento secondario: creatoIl ascendente (cronologia inserimento)
         return (a.creatoIl || "").localeCompare(b.creatoIl || "");
       });
-  }, [movimenti, filterTipo, filterMese, filterBu, filterText, filterOrigine]);
+  }, [movimenti, filterTipo, filterMese, filterBu, filterText, filterOrigine, contiMap]);
 
   const handleEdit = async (payload) => {
     try {
@@ -4717,6 +4758,8 @@ function PageMovimenti({ conti, movimenti, saldiIniziali, stagione, categorie, o
         );
       })()}
 
+      <CampoCerca value={filterText} onChange={setFilterText} placeholder="Cerca descrizione, conto, importo, data, documento…" />
+
       <div className="filters">
         <span className="label">Filtri:</span>
         <select value={filterTipo} onChange={e => setFilterTipo(e.target.value)}>
@@ -4738,7 +4781,6 @@ function PageMovimenti({ conti, movimenti, saldiIniziali, stagione, categorie, o
           <option value="new">Solo nuovi</option>
           <option value="imp">Solo importati</option>
         </select>
-        <input type="text" placeholder="cerca testo…" value={filterText} onChange={e => setFilterText(e.target.value)} />
         {(filterTipo || filterMese || filterBu || filterText || filterOrigine) && (
           <button className="btn ghost sm" onClick={() => { setFilterTipo(""); setFilterMese(""); setFilterBu(""); setFilterText(""); setFilterOrigine(""); }}>Reset</button>
         )}
@@ -5948,6 +5990,7 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
   const [tab, setTab] = useState("cron"); // cron | mastrino
   const [contoMastrino, setContoMastrino] = useState("");
   const [filterBu, setFilterBu] = useState(""); // "" = tutte le BU
+  const [cerca, setCerca] = useState("");       // ricerca nella vista cronologica
   // Ordine della vista cronologica (ricordato su questo dispositivo)
   const [ordine, setOrdine] = useState(() => { try { return localStorage.getItem("libroGiornale:ordine") || "cron"; } catch (e) { return "cron"; } });
   useEffect(() => { try { localStorage.setItem("libroGiornale:ordine", ordine); } catch (e) {} }, [ordine]);
@@ -6011,6 +6054,17 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
       return { codice: cod, nome: contiMap[cod]?.nome || `Conto ${cod}`, saldo, chiuso: Math.abs(saldo) < 0.01, attivo: (dare + avere) > 0 };
     });
   }, [filterBu, scrittureView, contiMap]);
+
+  // Ricerca: tiene le scritture INTERE (tutte le righe) in cui compaiono tutte le parole.
+  // Non tocca totali, quadratura e mastrini, che restano calcolati su tutto.
+  const scrittureTrovate = useMemo(() => {
+    const parole = paroleCerca(cerca);
+    if (!parole.length) return scrittureView;
+    return scrittureView.filter(s => corrispondeCerca(parole,
+      s.descrizione, s.bu, s.composta ? "composta" : "", "n. " + s.n, "n " + s.n,
+      testoDataCerca(s.data),
+      ...s.righe.map(r => `${String(r.codice).padStart(2, "0")} ${r.codice} ${r.nome} ${testoImportoCerca(r.dare)} ${testoImportoCerca(r.avere)}`)));
+  }, [scrittureView, cerca]);
 
   const totD = scrittureView.reduce((s, sc) => s + sc.righe.reduce((sr, r) => sr + (r.dare || 0), 0), 0);
   const totA = scrittureView.reduce((s, sc) => s + sc.righe.reduce((sr, r) => sr + (r.avere || 0), 0), 0);
@@ -6167,6 +6221,17 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
       )}
 
       {tab === "cron" && (
+        <>
+          <CampoCerca value={cerca} onChange={setCerca} placeholder="Cerca descrizione, conto, importo, data, N.…" />
+          {cerca.trim() && (
+            <div className="cerca-esito">
+              {scrittureTrovate.length === 0 ? "Nessuna scrittura trovata" : `${scrittureTrovate.length} scrittur${scrittureTrovate.length === 1 ? "a trovata" : "e trovate"} su ${scrittureView.length}`}
+              {" · "}<a href="#" onClick={e => { e.preventDefault(); setCerca(""); }}>mostra tutte</a>
+            </div>
+          )}
+        </>
+      )}
+      {tab === "cron" && scrittureTrovate.length > 0 && (
         <div className="tbl-wrap" style={{maxHeight:"calc(100vh - 280px)", overflowY:"auto"}}>
           <table className="tbl">
             <thead>
@@ -6181,8 +6246,8 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
               </tr>
             </thead>
             <tbody>
-              {scrittureView.map((s, idx) => (
-                <React.Fragment key={idx}>
+              {scrittureTrovate.map((s, idx) => (
+                <React.Fragment key={s.n}>
                   {s.righe.map((r, ri) => (
                     <tr key={`${idx}-${ri}`} style={ri === 0 ? {borderTop: s.composta ? "2px solid #7c3aed" : "2px solid var(--rule-2)"} : {}}>
                       <td className="num mono" style={{color:"var(--ink-3)"}}>{ri === 0 ? s.n : ""}</td>
