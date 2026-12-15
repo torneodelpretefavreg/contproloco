@@ -1150,7 +1150,7 @@ const { useState, useEffect, useMemo, useCallback, useRef } = React;
 // ============================================================
 // CONFIG
 // ============================================================
-const APP_VERSION = "1.1.2";
+const APP_VERSION = "1.2.2";
 // Nome dell'ente: compare in testata, login, PDF ed Excel. Cambialo qui se serve.
 const ENTE = "Pro Loco Fabbrico APS";
 const ENTE_UP = ENTE.toUpperCase();
@@ -1828,17 +1828,23 @@ const ERRORI_AUTH = {
 const testoErroreAuth = (e) => ERRORI_AUTH[e && e.code] || ((e && e.message) || "Operazione non riuscita.");
 
 // ============================================================
-// ACCESSO RAPIDO: codice oppure Face ID / Touch ID / impronta.
-// Vale solo sul dispositivo dove lo si attiva. La sessione Firebase resta
-// salvata sul dispositivo (come "Resta connesso"); all'apertura dell'app, e
-// quando ci si torna dopo qualche minuto, l'app resta coperta finche' non si
-// mette il codice o si passa il riconoscimento. L'email e la password servono
-// sempre la prima volta, dopo "Esci" e dopo 5 codici sbagliati.
+// BLOCCO DELL'APP (come nella contabilita' del futsal): a ogni apertura, anche
+// da browser, bisogna rientrare. Chi ha attivato l'accesso rapido su questo
+// dispositivo rientra con codice o Face ID / Touch ID / impronta; chi non l'ha
+// attivato rientra con la sua password. Tutto funziona anche offline: la password
+// si controlla sul dispositivo (se ne salva solo l'impronta PBKDF2, come per il
+// codice, aggiornata a ogni accesso online). Vale anche quando si torna sull'app
+// dopo qualche minuto. Dopo l'accesso con la password, se sul dispositivo non
+// c'e' ancora un codice, l'app propone subito di sceglierlo.
+// L'accesso rapido vale solo sul dispositivo dove lo si attiva. L'email e la
+// password servono sempre la prima volta, dopo "Esci" e dopo 5 codici sbagliati.
 // Il codice non e' salvato: si salva solo la sua impronta (PBKDF2 con sale).
 // Face ID / impronta usano WebAuthn: la chiave sta nel portachiavi del telefono.
 // ============================================================
 let APPENA_AUTENTICATO = false;      // accesso con password appena fatto: niente blocco subito
 const SBL_TENTATIVI = 5;
+const SBL_MINUTI = 2;                // blocco predefinito quando si torna sull'app
+const SBL_MINUTI_SENZA_CODICE = 5;   // senza accesso rapido: dopo 5 minuti fuori servono email e password
 const SBL_KEY = uid => "accessoRapido:" + uid;
 const b64u = buf => { const a = new Uint8Array(buf); let t = ""; for (let i = 0; i < a.length; i++) t += String.fromCharCode(a[i]); return btoa(t).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
 const b64uDec = x => { let t = x.replace(/-/g, "+").replace(/_/g, "/"); while (t.length % 4) t += "="; return Uint8Array.from(atob(t), c => c.charCodeAt(0)); };
@@ -1852,6 +1858,35 @@ function scriviSblocco(uid, v) {
 async function hashPin(pin, sale, iter) {
   const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
   return b64u(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: b64uDec(sale), iterations: iter }, k, 256));
+}
+// impronta della password per poter sbloccare anche offline
+const PWV_KEY = uid => "accessoPw:" + uid;
+function leggiVerificaPw(uid) {
+  try { const v = JSON.parse(localStorage.getItem(PWV_KEY(uid)) || "null"); return v && v.hash ? v : null; } catch (e) { return null; }
+}
+function scriviVerificaPw(uid, v) {
+  try { if (v && v.hash) localStorage.setItem(PWV_KEY(uid), JSON.stringify(v)); else localStorage.removeItem(PWV_KEY(uid)); } catch (e) {}
+}
+async function salvaVerificaPw(uid, pw) {
+  try {
+    const sale = b64u(crypto.getRandomValues(new Uint8Array(16))), iter = 150000;
+    scriviVerificaPw(uid, { sale, iter, hash: await hashPin(pw, sale, iter), tentativi: 0 });
+  } catch (e) {}
+}
+function controllaNuovoPin(pin1, pin2) {
+  if (!/^\d{4,8}$/.test(pin1)) return "Il codice deve avere da 4 a 8 cifre.";
+  if (pin1 !== pin2) return "I due codici non coincidono.";
+  if (/^(\d)\1+$/.test(pin1) || "01234567890".includes(pin1) || "09876543210".includes(pin1)) return "Codice troppo facile (cifre tutte uguali o in fila): scegline un altro.";
+  return "";
+}
+async function creaPin(pin) {
+  const sale = b64u(crypto.getRandomValues(new Uint8Array(16))), iter = 150000;
+  return { sale, iter, hash: await hashPin(pin, sale, iter), lunghezza: pin.length, impostatoIl: new Date().toISOString() };
+}
+function salvaAccessoRapido(utente, nuovo) {
+  scriviSblocco(utente.uid, { dopoMinuti: SBL_MINUTI, ...nuovo, uid: utente.uid, nome: utente.nome, email: utente.email });
+  // la sessione deve restare sul dispositivo, altrimenti alla riapertura servirebbe di nuovo la password
+  try { firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(() => {}); } catch (e) {}
 }
 async function biometriaDisponibile() {
   try { return !!(window.PublicKeyCredential && window.isSecureContext && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch (e) { return false; }
@@ -1889,11 +1924,94 @@ const testoErroreBio = e => (e && e.name === "NotAllowedError") ? "Riconosciment
   : (e && e.name === "InvalidStateError") ? "Su questo dispositivo è già attivo."
   : "Riconoscimento non disponibile: " + ((e && e.message) || e);
 
-function SchermataBlocco({ utente, cfg, onSblocca, onEsci }) {
+// Dopo l'accesso con la password, su un dispositivo senza codice: propone di sceglierlo
+function SchermataAttivaBlocco({ utente, onFine }) {
+  const [passo, setPasso] = useState("pin");   // pin | bio
+  const [pin1, setPin1] = useState("");
+  const [pin2, setPin2] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [bioOk, setBioOk] = useState(false);
+  const nomeBio = nomeBiometria();
+  useEffect(() => { biometriaDisponibile().then(setBioOk); }, []);
+  const imposta = async (e) => {
+    e.preventDefault(); setErr("");
+    const problema = controllaNuovoPin(pin1, pin2);
+    if (problema) { setErr(problema); return; }
+    setBusy(true);
+    try {
+      salvaAccessoRapido(utente, { ...(leggiSblocco(utente.uid) || {}), pin: await creaPin(pin1), tentativi: 0 });
+      setPin1(""); setPin2("");
+      if (bioOk) { setPasso("bio"); setBusy(false); } else onFine();
+    } catch (er) { setErr("Non riesco a salvare il codice: " + (er.message || er)); setBusy(false); }
+  };
+  const attivaBio = async () => {
+    setErr(""); setBusy(true);
+    try { salvaAccessoRapido(utente, { ...(leggiSblocco(utente.uid) || {}), bio: await registraBiometria(utente) }); onFine(); }
+    catch (er) { setErr(testoErroreBio(er)); setBusy(false); }
+  };
+  const pinStyle = {fontSize:22, letterSpacing:"0.4em", textAlign:"center"};
+  return (
+    <div style={{position:"fixed", inset:0, zIndex:900, background:"var(--bg, #f6f4ef)", overflow:"auto"}}>
+      <div className="login-shell">
+        {passo === "pin" ? (
+          <form className="login-card" onSubmit={imposta}>
+            <div className="logo">{ENTE}</div>
+            <div className="tag">🔒 Proteggi l'app su questo dispositivo</div>
+            <p style={{fontSize:13, lineHeight:1.55, color:"var(--ink-2)", margin:"-4px 0 14px"}}>
+              L'app si blocca ogni volta che la chiudi. Scegli un codice da 4 a 8 cifre per riaprirla{bioOk ? `; dopo puoi attivare anche ${nomeBio}` : ""}.
+            </p>
+            {err && <div className="err">{err}</div>}
+            <div className="field">
+              <label>Codice</label>
+              <input type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="new-password" autoFocus maxLength={8}
+                value={pin1} onChange={e => { setPin1(e.target.value.replace(/\D/g, "")); setErr(""); }} style={pinStyle} />
+            </div>
+            <div className="field">
+              <label>Ripeti il codice</label>
+              <input type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="new-password" maxLength={8}
+                value={pin2} onChange={e => { setPin2(e.target.value.replace(/\D/g, "")); setErr(""); }} style={pinStyle} />
+            </div>
+            <button className="btn accent" type="submit" disabled={busy || !pin1 || !pin2}>{busy ? "Salvo…" : "Attiva codice"}</button>
+            <div style={{textAlign:"center", marginTop:14, fontSize:12.5, lineHeight:1.5}}>
+              <a href="#" onClick={e => { e.preventDefault(); onFine(); }}>Più tardi</a>
+              <div style={{color:"var(--ink-3)", marginTop:4}}>Senza codice, ogni volta che riapri l'app ti chiede la password.</div>
+            </div>
+          </form>
+        ) : (
+          <div className="login-card">
+            <div className="logo">{ENTE}</div>
+            <div className="tag">✓ Codice attivato</div>
+            <p style={{fontSize:13, lineHeight:1.55, color:"var(--ink-2)", margin:"-4px 0 14px"}}>Vuoi aprire l'app anche con {nomeBio} su questo dispositivo?</p>
+            {err && <div className="err">{err}</div>}
+            <button type="button" className="btn accent" onClick={attivaBio} disabled={busy}>Attiva {nomeBio}</button>
+            <div style={{textAlign:"center", marginTop:14, fontSize:12.5}}>
+              <a href="#" onClick={e => { e.preventDefault(); onFine(); }}>Non ora, uso il codice</a>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SchermataBlocco({ utente, cfg, pwv, onSblocca, onEsci }) {
   const [pin, setPin] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const bio = cfg && cfg.bio, haPin = cfg && cfg.pin;
+  const conPw = !bio && !haPin && !!pwv;   // nessun accesso rapido: si sblocca con la password (anche offline)
+  const provaPw = async () => {
+    if (!conPw || busy || !pin) return;
+    setBusy(true); setErr("");
+    const v = leggiVerificaPw(utente.uid) || pwv;
+    if ((await hashPin(pin, v.sale, v.iter)) === v.hash) { scriviVerificaPw(utente.uid, { ...v, tentativi: 0 }); onSblocca(); return; }
+    const t = (v.tentativi || 0) + 1;
+    if (t >= SBL_TENTATIVI) { scriviVerificaPw(utente.uid, null); onEsci("Troppe password sbagliate: rientra con email e password (serve la rete)."); return; }
+    scriviVerificaPw(utente.uid, { ...v, tentativi: t });
+    setErr(`Password sbagliata. ${SBL_TENTATIVI - t === 1 ? "Ancora 1 tentativo" : "Ancora " + (SBL_TENTATIVI - t) + " tentativi"}.`);
+    setPin(""); setBusy(false);
+  };
   const nomeBio = nomeBiometria();
   const provaBio = async (auto) => {
     setErr("");
@@ -1926,10 +2044,20 @@ function SchermataBlocco({ utente, cfg, onSblocca, onEsci }) {
   return (
     <div style={{position:"fixed", inset:0, zIndex:900, background:"var(--bg, #f6f4ef)", overflow:"auto"}}>
       <div className="login-shell">
-        <form className="login-card" onSubmit={e => { e.preventDefault(); provaPin(pin); }}>
+        <form className="login-card" onSubmit={e => { e.preventDefault(); conPw ? provaPw() : provaPin(pin); }}>
           <div className="logo">{ENTE}</div>
           <div className="tag">🔒 App bloccata · {utente.nome}</div>
           {err && <div className="err">{err}</div>}
+          {conPw && (
+            <>
+              <div className="field">
+                <label>Password di {utente.email}</label>
+                <input type="password" autoComplete="current-password" autoFocus value={pin} onChange={e => { setPin(e.target.value); setErr(""); }} disabled={busy} aria-label="Password" />
+              </div>
+              <button className="btn accent" type="submit" disabled={busy || !pin}>{busy ? "Controllo…" : "Sblocca"}</button>
+              <div style={{fontSize:12, color:"var(--ink-3)", textAlign:"center", marginTop:10, lineHeight:1.5}}>Con un codice o il Face ID (menu «Accesso rapido») fai prima.</div>
+            </>
+          )}
           {bio && (
             <button type="button" className="btn accent" style={{marginBottom: haPin ? 16 : 0}} onClick={() => provaBio(false)}>Sblocca con {nomeBio}</button>
           )}
@@ -1945,7 +2073,7 @@ function SchermataBlocco({ utente, cfg, onSblocca, onEsci }) {
             </>
           )}
           <div style={{textAlign:"center", marginTop:14, fontSize:12.5}}>
-            <a href="#" onClick={e => { e.preventDefault(); onEsci(""); }}>Entra con email e password</a>
+            <a href="#" onClick={e => { e.preventDefault(); onEsci(""); }}>{conPw ? "Entra con un altro utente" : "Entra con email e password"}</a>
           </div>
         </form>
       </div>
@@ -2083,22 +2211,16 @@ function PageAccessoRapido({ utente, onToast }) {
   const nomeBio = nomeBiometria();
   useEffect(() => { biometriaDisponibile().then(setBioOk); }, []);
   const salva = (nuovo) => {
-    const v = { dopoMinuti: 5, ...nuovo, uid: utente.uid, nome: utente.nome, email: utente.email };
-    scriviSblocco(utente.uid, v);
+    salvaAccessoRapido(utente, nuovo);
     setCfg(leggiSblocco(utente.uid) || {});
-    // la sessione deve restare sul dispositivo, altrimenti alla riapertura servirebbe di nuovo la password
-    try { firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(() => {}); } catch (e) {}
   };
   const impostaPin = async (e) => {
     e.preventDefault(); setErr("");
-    if (!/^\d{4,8}$/.test(pin1)) { setErr("Il codice deve avere da 4 a 8 cifre."); return; }
-    if (pin1 !== pin2) { setErr("I due codici non coincidono."); return; }
-    if (/^(\d)\1+$/.test(pin1) || "01234567890".includes(pin1) || "09876543210".includes(pin1)) { setErr("Codice troppo facile (cifre tutte uguali o in fila): scegline un altro."); return; }
+    const problema = controllaNuovoPin(pin1, pin2);
+    if (problema) { setErr(problema); return; }
     setBusy(true);
     try {
-      const sale = b64u(crypto.getRandomValues(new Uint8Array(16))), iter = 150000;
-      const hash = await hashPin(pin1, sale, iter);
-      salva({ ...cfg, pin: { sale, iter, hash, lunghezza: pin1.length, impostatoIl: new Date().toISOString() }, tentativi: 0 });
+      salva({ ...cfg, pin: await creaPin(pin1), tentativi: 0 });
       setPin1(""); setPin2("");
       onToast && onToast("Codice attivato su questo dispositivo");
     } catch (er) { setErr("Non riesco a salvare il codice: " + (er.message || er)); }
@@ -2122,7 +2244,7 @@ function PageAccessoRapido({ utente, onToast }) {
       <div className="page-head">
         <div>
           <h2>Accesso rapido</h2>
-          <div className="sub">Entra con un codice o con {nomeBio}, senza riscrivere email e password · solo su questo dispositivo</div>
+          <div className="sub">L'app si blocca ogni volta che la chiudi: riaprila con un codice o con {nomeBio} invece di email e password · solo su questo dispositivo</div>
         </div>
       </div>
       {err && <div className="card" style={{padding:12, marginBottom:12, color:"var(--danger)"}}>{err}</div>}
@@ -2172,9 +2294,10 @@ function PageAccessoRapido({ utente, onToast }) {
             <div style={{fontWeight:600}}>Blocca l'app</div>
             <div style={{fontSize:12.5, color:"var(--ink-2)", marginTop:2}}>Sempre all'apertura. In più, quando torni sull'app dopo:</div>
           </div>
-          <select value={cfg.dopoMinuti ?? 5} disabled={!attivo} onChange={e => salva({ ...cfg, dopoMinuti: Number(e.target.value) })} style={{width:"auto"}}>
+          <select value={cfg.dopoMinuti ?? SBL_MINUTI} disabled={!attivo} onChange={e => salva({ ...cfg, dopoMinuti: Number(e.target.value) })} style={{width:"auto"}}>
             <option value={0}>subito</option>
             <option value={1}>1 minuto</option>
+            <option value={2}>2 minuti</option>
             <option value={5}>5 minuti</option>
             <option value={15}>15 minuti</option>
             <option value={60}>1 ora</option>
@@ -2185,7 +2308,7 @@ function PageAccessoRapido({ utente, onToast }) {
       </div>
 
       <div style={{fontSize:12.5, lineHeight:1.6, color:"var(--ink-3)", maxWidth:680}}>
-        Vale solo su questo dispositivo: sugli altri si entra come sempre. Email e password servono la prima volta, dopo «Esci» e dopo {SBL_TENTATIVI} codici sbagliati.
+        Vale solo su questo dispositivo. Dove non c'è né codice né {nomeBio}, a ogni apertura (e dopo {SBL_MINUTI_SENZA_CODICE} minuti fuori dall'app) l'app chiede la password. Il blocco funziona anche offline. Email e password servono comunque la prima volta, dopo «Esci» e dopo {SBL_TENTATIVI} codici sbagliati.
         Il codice non viene salvato in chiaro e {nomeBio} resta nel telefono: l'app non vede mai il tuo volto o la tua impronta.
       </div>
     </div>
@@ -2210,7 +2333,8 @@ function Login({ adminCreato, messaggio }) {
     try {
       await firebase.auth().setPersistence(ricorda ? firebase.auth.Auth.Persistence.LOCAL : firebase.auth.Auth.Persistence.SESSION);
       APPENA_AUTENTICATO = true;
-      await firebase.auth().signInWithEmailAndPassword(email.trim(), pw);
+      const cred = await firebase.auth().signInWithEmailAndPassword(email.trim(), pw);
+      if (cred && cred.user) salvaVerificaPw(cred.user.uid, pw);
     } catch (er) { APPENA_AUTENTICATO = false; setErr(testoErroreAuth(er)); setBusy(false); }
   };
   const creaAdmin = async (e) => {
@@ -2224,6 +2348,7 @@ function Login({ adminCreato, messaggio }) {
       APPENA_AUTENTICATO = true;
       const cred = await firebase.auth().createUserWithEmailAndPassword(email.trim(), pw);
       const uid = cred.user.uid;
+      salvaVerificaPw(uid, pw);
       // utente admin + segnale "amministratore creato", nella stessa scrittura
       await db.ref().update({
         [`utenti/${uid}`]: { nome: nome.trim(), email: email.trim().toLowerCase(), ruolo: "admin", attivo: true, creatoIl: new Date().toISOString(), creatoDa: "primo accesso" },
@@ -2369,31 +2494,45 @@ function RootContenuto() {
   const [adminCreato, setAdminCreato] = useState(null);
   const [bloccato, setBloccato] = useState(false);
   const [cfgSbl, setCfgSbl] = useState(null);
+  const [attivaBlocco, setAttivaBlocco] = useState(false);   // proposta del codice dopo l'accesso con la password
+  const [pwvSbl, setPwvSbl] = useState(null);                 // impronta della password: sblocco senza codice, anche offline
   const appRef = useRef(null);
   const uidApp = stato.fase === "app" && stato.utente ? stato.utente.uid : null;
   // accesso rapido: blocco all'apertura e quando si torna sull'app dopo un po'
   React.useLayoutEffect(() => {
-    if (!uidApp) { setCfgSbl(null); setBloccato(false); return; }
-    const c = leggiSblocco(uidApp);
+    if (!uidApp) { setCfgSbl(null); setPwvSbl(null); setBloccato(false); setAttivaBlocco(false); return; }
+    const c = leggiSblocco(uidApp), pw = leggiVerificaPw(uidApp);
     let salta = false;
     try { salta = sessionStorage.getItem("saltaBlocco") === uidApp; sessionStorage.removeItem("saltaBlocco"); } catch (e) {}
-    setCfgSbl(c);
-    setBloccato(!!c && !APPENA_AUTENTICATO && !salta);
+    const appena = APPENA_AUTENTICATO;
     APPENA_AUTENTICATO = false;
-    const rileggi = () => setCfgSbl(leggiSblocco(uidApp));
+    // sessione di prima di questa versione, senza codice ne' impronta della password: serve un accesso con la password
+    if (!c && !pw && !appena && !salta) { esci("Per sicurezza ora l'app chiede l'accesso ogni volta che la riapri. Dopo l'accesso scegli un codice: le prossime volte entri con quello o con il Face ID, anche offline."); return; }
+    setCfgSbl(c); setPwvSbl(pw);
+    setBloccato(!!(c || pw) && !appena && !salta);
+    setAttivaBlocco(!c && appena);
+    const rileggi = () => { setCfgSbl(leggiSblocco(uidApp)); setPwvSbl(leggiVerificaPw(uidApp)); };
     let via = null;
     const vis = () => {
       if (document.visibilityState === "hidden") { via = Date.now(); return; }
       if (via === null) return;
-      const x = leggiSblocco(uidApp), min = x ? (x.dopoMinuti ?? 5) : -1;
-      if (x && min >= 0 && Date.now() - via >= min * 60000) setBloccato(true);
+      const x = leggiSblocco(uidApp), fuori = Date.now() - via;
       via = null;
+      if (!x) {
+        if (fuori < SBL_MINUTI_SENZA_CODICE * 60000) return;
+        const p = leggiVerificaPw(uidApp);
+        if (p) { setPwvSbl(p); setBloccato(true); }
+        else esci("Sei rimasto fuori dall'app per un po': rientra con email e password.");
+        return;
+      }
+      const min = x.dopoMinuti ?? SBL_MINUTI;
+      if (min >= 0 && fuori >= min * 60000) setBloccato(true);
     };
     window.addEventListener("accessoRapido", rileggi);
     document.addEventListener("visibilitychange", vis);
     return () => { window.removeEventListener("accessoRapido", rileggi); document.removeEventListener("visibilitychange", vis); };
   }, [uidApp]);
-  const bloccoAttivo = !!(bloccato && cfgSbl);
+  const bloccoAttivo = !!(bloccato && (cfgSbl || pwvSbl)) || attivaBlocco;
   useEffect(() => {
     const el = appRef.current; if (!el) return;
     if (bloccoAttivo) el.setAttribute("inert", ""); else el.removeAttribute("inert");
@@ -2456,9 +2595,10 @@ function RootContenuto() {
   return (
     <>
       <div ref={appRef} style={{display:"contents"}} aria-hidden={bloccoAttivo ? "true" : undefined}>
-        <App utente={stato.utente} onBlocca={cfgSbl ? () => setBloccato(true) : null} />
+        <App utente={stato.utente} onBlocca={cfgSbl || pwvSbl ? () => setBloccato(true) : null} />
       </div>
-      {bloccoAttivo && <SchermataBlocco utente={stato.utente} cfg={cfgSbl} onSblocca={() => setBloccato(false)} onEsci={esci} />}
+      {attivaBlocco ? <SchermataAttivaBlocco utente={stato.utente} onFine={() => setAttivaBlocco(false)} />
+        : bloccoAttivo && <SchermataBlocco utente={stato.utente} cfg={cfgSbl} pwv={pwvSbl} onSblocca={() => setBloccato(false)} onEsci={esci} />}
     </>
   );
 }
