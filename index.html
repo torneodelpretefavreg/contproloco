@@ -1150,7 +1150,7 @@ const { useState, useEffect, useMemo, useCallback, useRef } = React;
 // ============================================================
 // CONFIG
 // ============================================================
-const APP_VERSION = "1.2.3";
+const APP_VERSION = "1.2.4";
 // Nome dell'ente: compare in testata, login, PDF ed Excel. Cambialo qui se serve.
 const ENTE = "Pro Loco Fabbrico APS";
 const ENTE_UP = ENTE.toUpperCase();
@@ -2505,6 +2505,45 @@ function useAggiornamentoDisponibile() {
 function aggiornaApp() {
   // nuovo indirizzo = la pagina non puo' arrivare dalla memoria del telefono
   location.replace(location.pathname + "?" + AGG_PARAM + "=" + Date.now() + location.hash);
+}
+
+// Voce fissa in fondo al menu: versione in uso e "Cerca aggiornamenti".
+async function cercaVersioneNuova() {
+  // true = sul sito c'e' una pagina piu' nuova di quella in uso
+  const mia = Date.parse(document.lastModified);
+  const r = await fetch(location.pathname + "?" + AGG_PARAM + "c=" + Date.now(), { method: "HEAD", cache: "no-store" });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const lm = Date.parse(r.headers.get("last-modified") || "");
+  return isFinite(mia) && isFinite(lm) && lm - mia > 2000;
+}
+function VoceVersione() {
+  const [stato, setStato] = useState("");   // "" | cerco | ultima | errore
+  const pubblicata = (() => {
+    const d = new Date(document.lastModified);
+    return isNaN(d) ? "" : d.toLocaleDateString("it-IT", { day: "2-digit", month: "2-digit", year: "numeric" }) + " " + d.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" });
+  })();
+  const cerca = async () => {
+    setStato("cerco");
+    if (navigator.onLine === false) { setStato("errore"); return; }
+    try { if (await cercaVersioneNuova()) aggiornaApp(); else setStato("ultima"); }
+    catch (e) { setStato("errore"); }
+  };
+  const piccolo = {fontSize:11.5, color:"var(--ink-3)", lineHeight:1.5};
+  return (
+    <div style={{padding:"14px 12px 18px", marginTop:10, borderTop:"1px solid var(--rule)"}}>
+      <div style={{fontSize:12.5, fontWeight:600, color:"var(--ink-2)"}}>Versione {APP_VERSION}</div>
+      {pubblicata && <div style={piccolo}>pubblicata il {pubblicata}</div>}
+      <button type="button" className="btn" onClick={cerca} disabled={stato === "cerco"} style={{width:"100%", justifyContent:"center", marginTop:8}}>
+        {stato === "cerco" ? "Controllo…" : "⟳ Cerca aggiornamenti"}
+      </button>
+      {stato === "ultima" && (
+        <div style={{...piccolo, marginTop:6}}>✓ Hai già l'ultima versione. <a href="#" onClick={e => { e.preventDefault(); aggiornaApp(); }}>Ricarica comunque</a></div>
+      )}
+      {stato === "errore" && (
+        <div style={{...piccolo, marginTop:6, color:"var(--danger)"}}>Non riesco a controllare: serve la rete. Riprova tra poco.</div>
+      )}
+    </div>
+  );
 }
 
 function AvvisoAggiornamento() {
@@ -21695,6 +21734,7 @@ function App({ utente, onBlocca }) {
               <button className={"navlink " + (page==="registro"?"active":"")} onClick={() => setPage("registro")}><span className="ico">🕘</span> Registro attività</button>
             </>
           )}
+          <VoceVersione />
         </nav>
         {sidebarOpen && <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)}></div>}
 
